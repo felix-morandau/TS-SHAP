@@ -81,7 +81,8 @@ def test_expand_to_timesteps_from_array():
     assert phi_ts.shape == (T, F)
     # Values within each window should equal phi[w] / window_length
     for w, (s, e) in enumerate(bounds):
-        np.testing.assert_allclose(phi_ts[s:e], phi[w] / (e - s), rtol=1e-6)
+        expected = np.tile(phi[w] / (e - s), (e - s, 1))
+        np.testing.assert_allclose(phi_ts[s:e], expected, rtol=1e-6)
 
 
 def test_expand_to_timesteps_array_requires_boundaries():
@@ -97,9 +98,16 @@ def test_expand_to_timesteps_array_requires_boundaries():
 def test_explain_global_feature_mode():
     dataset = RNG.standard_normal((20, T, F)).astype(np.float32)
     bounds = UniformSegmentation(window_size=6).segment(dataset[0])
-    exp = _make_explainer().explain_global(dataset, bounds, mode="feature", n_instances_per_window=3)
+    explainer = TimeSeriesSHAPExplainer(
+        predict_fn=predict_fn,
+        n_perturbations=64,
+        background_dataset=X_BG,
+        instances_per_window=3,
+        random_state=0,
+    )
+    exp = explainer.explain_global(dataset, bounds, mode="feature")
     assert isinstance(exp, GlobalExplanation)
-    assert exp.shap_values.shape == (len(bounds), F)
+    assert exp.global_shap.shape == (len(bounds), F)
 
 
 # ---------------------------------------------------------------------------

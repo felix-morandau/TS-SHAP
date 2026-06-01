@@ -250,7 +250,7 @@ def deletion_auc(
         losses.append(_task_loss(y, preds, task))
 
     losses_arr = np.array(losses)
-    auc = float(np.trapz(losses_arr, deletion_fracs))
+    auc = float(np.trapezoid(losses_arr, deletion_fracs))
     return auc, deletion_fracs, losses_arr
 
 

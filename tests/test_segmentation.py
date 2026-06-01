@@ -49,13 +49,13 @@ def test_changepoint_segmentation():
 
 
 def test_slope_change_segmentation():
-    seg = SlopeChangeSegmentation(threshold=0.01, min_size=4)
+    seg = SlopeChangeSegmentation(threshold=0.01, min_segment_length=4)
     bounds = seg.segment(TS)
     _check_boundaries(bounds, T)
 
 
 def test_rolling_std_segmentation():
-    seg = RollingStdSegmentation(window=5, threshold=0.5, min_size=4)
+    seg = RollingStdSegmentation(window=5, ratio_threshold=0.5, min_segment_length=4)
     bounds = seg.segment(TS)
     _check_boundaries(bounds, T)
 
