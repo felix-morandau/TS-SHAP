@@ -6,21 +6,27 @@ Custom model-agnostic Kernel-SHAP framework for multivariate time series data.
 Design pillars
 --------------
 * **Model-agnostic**: the model is accessed exclusively through a ``predict_fn``
-  callable that maps (n_samples, T, F) arrays → (n_samples,) scalars.
+  callable that maps (n_samples, T, F) arrays -> (n_samples,) scalars.
 * **Decoupled segmentation**: segment boundaries arrive as pre-computed indices
   produced by an external segmentation module (see ``segmentation.py``).
-* **Dynamic linear baselines**: for every (window, feature) pair the baseline is
-  the straight line connecting the first and last value of that segment.
+* **Mode-specific baselines**:
+  - *window mode*: each masked window is replaced by a **fixed, coalition-independent**
+    reference -- the dataset mean (``background_dataset.mean(axis=0)``) when one is
+    provided, otherwise the instance's own temporal mean broadcast across time.
+    Coalition-independence is required so that the value function v(z) is linear in z,
+    as assumed by Kernel SHAP.
+  - *feature mode*: masked (window, feature) atoms are replaced with the
+    dataset-mean time series for that feature, precomputed from a background
+    dataset supplied at construction time.
 * **Two explanation modes**:
-  - *window*  – entire windows treated as super-features.
-  - *feature* – individual (window, feature) pairs treated as atomic features.
+  - *window*  - entire windows treated as super-features.
+  - *feature* - individual (window, feature) pairs treated as atomic features.
 * **Global aggregation**: local Shapley values from multiple instances per window
   are pooled into a single global explanation array.
 """
 
 from __future__ import annotations
 
-import itertools
 import warnings
 from dataclasses import dataclass, field
 from typing import Callable, Literal, Sequence
@@ -43,12 +49,12 @@ class WindowExplanation:
     shap_values : np.ndarray, shape (n_windows,)
         Shapley value attributed to each window (super-feature).
     base_value : float
-        The model output when all windows are replaced by their baselines,
-        i.e. the 'empty-coalition' prediction.
+        The model output when all windows are replaced by their baselines
+        (global instance mean), i.e. the 'empty-coalition' prediction.
     instance : np.ndarray, shape (T, F)
         The original time series instance that was explained.
     segment_boundaries : list[tuple[int, int]]
-        ``[(start0, end0), (start1, end1), …]`` defining each window.
+        ``[(start0, end0), (start1, end1), ...]`` defining each window.
     """
     shap_values: np.ndarray
     base_value: float
@@ -66,12 +72,12 @@ class FeatureExplanation:
     shap_values : np.ndarray, shape (n_windows, n_features)
         Shapley value for each (window, feature) combination.
     base_value : float
-        The model output when every (window, feature) is replaced by its
-        linear baseline.
+        The model output when every (window, feature) atom is replaced by the
+        dataset-mean value at the corresponding (timestep, feature) position.
     instance : np.ndarray, shape (T, F)
         The original time series instance that was explained.
     segment_boundaries : list[tuple[int, int]]
-        ``[(start0, end0), …]`` defining each window.
+        ``[(start0, end0), ...]`` defining each window.
     feature_names : list[str]
         Names of the F features.
     """
@@ -111,40 +117,6 @@ class GlobalExplanation:
 
 
 # ---------------------------------------------------------------------------
-# Baseline helper
-# ---------------------------------------------------------------------------
-
-def _linear_baseline(segment: np.ndarray) -> np.ndarray:
-    """
-    Compute the linear-interpolation baseline for a single segment.
-
-    For a segment of length ``L`` and ``F`` features, the baseline for
-    feature ``f`` is the straight line from ``segment[0, f]`` to
-    ``segment[-1, f]``.
-
-    Parameters
-    ----------
-    segment : np.ndarray, shape (L, F)
-        Raw values for a single window.
-
-    Returns
-    -------
-    baseline : np.ndarray, shape (L, F)
-        Linear baseline values.
-    """
-    L, F = segment.shape
-    if L == 1:
-        return segment.copy()
-
-    t = np.linspace(0.0, 1.0, L)                        # (L,)
-    start = segment[0]                                   # (F,)
-    end   = segment[-1]                                  # (F,)
-    # broadcast: t[:, None] * (end - start)[None, :] + start[None, :]
-    baseline = start[None, :] + t[:, None] * (end - start)[None, :]
-    return baseline                                       # (L, F)
-
-
-# ---------------------------------------------------------------------------
 # Core SHAP solver (weighted least squares / Kernel SHAP style)
 # ---------------------------------------------------------------------------
 
@@ -160,6 +132,13 @@ def _kernel_shap_weights(n_features: int, coalition_sizes: np.ndarray) -> np.nda
     boundary conditions (all-off / all-on predictions) anchor the
     regression.
 
+    Log-space computation with max-normalisation prevents underflow when M
+    is large (e.g. M = n_windows x n_features = 68 for feature mode).
+    Normalising by subtracting the maximum log-weight before exponentiating
+    rescales all regular weights so the largest equals 1.0; it does not
+    affect the WLS solution because multiplying all weights by the same
+    constant leaves the regression optimum unchanged.
+
     Parameters
     ----------
     n_features : int
@@ -172,21 +151,35 @@ def _kernel_shap_weights(n_features: int, coalition_sizes: np.ndarray) -> np.nda
     weights : np.ndarray, shape (N,)
     """
     M = n_features
-    weights = np.empty(len(coalition_sizes), dtype=float)
     large = 1e6  # anchor weight for boundary conditions
+
+    # First pass: collect log-weights for non-boundary coalitions
+    log_weights = np.empty(len(coalition_sizes))
+    is_boundary = np.empty(len(coalition_sizes), dtype=bool)
 
     for i, sz in enumerate(coalition_sizes):
         if sz == 0 or sz == M:
-            weights[i] = large
+            is_boundary[i] = True
+            log_weights[i] = 0.0  # placeholder
         else:
-            binom = _log_binom(M, sz)
-            log_w = (
+            is_boundary[i] = False
+            binom = _log_binom(M, int(sz))
+            log_weights[i] = (
                 np.log(M - 1)
                 - binom
-                - np.log(sz)
-                - np.log(M - sz)
+                - np.log(int(sz))
+                - np.log(M - int(sz))
             )
-            weights[i] = np.exp(log_w)
+
+    # Normalise regular weights to avoid underflow: shift so max log-weight = 0
+    # (equivalent to dividing all regular weights by their maximum value).
+    regular_mask = ~is_boundary
+    if regular_mask.any():
+        max_lw = log_weights[regular_mask].max()
+        weights = np.where(is_boundary, large, np.exp(log_weights - max_lw))
+    else:
+        weights = np.where(is_boundary, large, 0.0)
+
     return weights
 
 
@@ -205,11 +198,13 @@ def _weighted_least_squares_shap(
     """
     Solve for Shapley values via weighted least-squares regression.
 
-    Minimises  Σ_i  w_i · (φ·z_i − (f(x_i) − v(∅)))²
-    subject to Σ_j φ_j = f(x) − v(∅)  (efficiency axiom).
+    Minimises  sum_i  w_i * (phi*z_i - (f(x_i) - v(empty)))^2
 
-    Uses the closed-form WLS normal equations with a ridge regulariser
-    (λ = 1e-6) for numerical stability.
+    The efficiency axiom (sum_j phi_j = f(x) - v(empty)) is enforced implicitly by
+    assigning a large weight (1e6) to the all-ones coalition row, which
+    strongly anchors the regression to the correct sum.  A ridge regulariser
+    (lam = 1e-6) provides numerical stability without meaningfully distorting
+    the solution given that anchor weight.
 
     Parameters
     ----------
@@ -220,7 +215,7 @@ def _weighted_least_squares_shap(
     weights : np.ndarray, shape (N,)
         Kernel SHAP weights.
     base_value : float
-        Model prediction with all features replaced (v(∅)).
+        Model prediction with all features replaced (v(empty)).
 
     Returns
     -------
@@ -228,12 +223,14 @@ def _weighted_least_squares_shap(
         Shapley value estimates.
     """
     y = fx - base_value                  # centred targets
-    W = np.diag(weights)
 
-    # WLS normal equations:  (Z^T W Z + λI) φ = Z^T W y
-    ZtW = Z.T @ W
-    A = ZtW @ Z + 1e-6 * np.eye(Z.shape[1])
-    b = ZtW @ y
+    # Scale each row of Z by its weight -- avoids constructing an (NxN) diagonal
+    # matrix and reduces cost from O(M*N^2) to O(M*N*M).
+    Zw = Z * weights[:, None]            # (N, M)
+
+    # WLS normal equations:  (Z^T W Z + lamI) phi = Z^T W y
+    A = Zw.T @ Z + 1e-6 * np.eye(Z.shape[1])
+    b = Zw.T @ y
 
     try:
         phi = np.linalg.solve(A, b)
@@ -272,13 +269,20 @@ class TimeSeriesSHAPExplainer:
         Seed for the internal NumPy RNG for reproducibility.
     feature_names : list[str] | None, default None
         Human-readable names for the F features.  If ``None``, names are
-        auto-generated as ``['f0', 'f1', …]``.
+        auto-generated as ``['f0', 'f1', ...]``.
+    background_dataset : np.ndarray | None, default None
+        Dataset of shape ``(N, T, F)`` used to compute the per-feature mean
+        time series for *feature-mode* baselines.  Required when calling
+        :py:meth:`explain_instance` with ``mode='feature'``.  When omitted,
+        :py:meth:`explain_global` automatically derives the mean from the
+        dataset it receives.
 
     Examples
     --------
     >>> explainer = TimeSeriesSHAPExplainer(predict_fn=my_model.predict,
     ...                                     n_perturbations=256,
-    ...                                     random_state=42)
+    ...                                     random_state=42,
+    ...                                     background_dataset=train_data)
     >>> local_exp = explainer.explain_instance(ts_array, segment_boundaries,
     ...                                        mode='window')
     >>> global_exp = explainer.explain_global(ts_dataset, segment_boundaries)
@@ -291,19 +295,26 @@ class TimeSeriesSHAPExplainer:
         instances_per_window: int = 32,
         random_state: int | None = None,
         feature_names: list[str] | None = None,
+        background_dataset: np.ndarray | None = None,
     ) -> None:
         if not callable(predict_fn):
             raise TypeError("`predict_fn` must be callable.")
         if n_perturbations < 2:
-            raise ValueError("`n_perturbations` must be ≥ 2.")
+            raise ValueError("`n_perturbations` must be >= 2.")
         if instances_per_window < 1:
-            raise ValueError("`instances_per_window` must be ≥ 1.")
+            raise ValueError("`instances_per_window` must be >= 1.")
 
         self.predict_fn = predict_fn
         self.n_perturbations = n_perturbations
         self.instances_per_window = instances_per_window
         self.rng = np.random.default_rng(random_state)
         self._feature_names: list[str] | None = feature_names
+
+        if background_dataset is not None:
+            bg = self._coerce_dataset(background_dataset)
+            self._dataset_mean: np.ndarray | None = bg.mean(axis=0)  # (T, F)
+        else:
+            self._dataset_mean = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -323,13 +334,14 @@ class TimeSeriesSHAPExplainer:
         instance : np.ndarray, shape (T, F)
             A single multivariate time series sample.
         segment_boundaries : sequence of (int, int)
-            Pre-computed window boundaries as ``[(start, end), …]`` where
+            Pre-computed window boundaries as ``[(start, end), ...]`` where
             *end* is **exclusive** (Python slice convention).  Produced by
             the external segmentation module.
         mode : {'window', 'feature'}, default 'window'
             - ``'window'``:  treat each window as one super-feature.
             - ``'feature'``: treat each (window, feature) pair as one
-              atomic feature.
+              atomic feature.  Requires ``background_dataset`` to have been
+              supplied at construction time.
 
         Returns
         -------
@@ -346,7 +358,14 @@ class TimeSeriesSHAPExplainer:
         if mode == "window":
             return self._explain_window_mode(instance, boundaries)
         elif mode == "feature":
-            return self._explain_feature_mode(instance, boundaries, feature_names)
+            if self._dataset_mean is None:
+                raise RuntimeError(
+                    "Feature mode requires a background dataset for baselines. "
+                    "Pass `background_dataset` when constructing the explainer."
+                )
+            return self._explain_feature_mode(
+                instance, boundaries, feature_names, self._dataset_mean
+            )
         else:
             raise ValueError(f"Unknown mode '{mode}'. Choose 'window' or 'feature'.")
 
@@ -363,6 +382,13 @@ class TimeSeriesSHAPExplainer:
         uniformly from ``dataset`` (with replacement if necessary) and
         explained locally.  The global attribution is the mean of the
         **absolute** Shapley values across all sampled instances.
+
+        Both modes use a fixed, coalition-independent reference for masked atoms.
+        For *window mode*, the reference is the stored ``background_dataset`` mean
+        (or the per-instance temporal mean when none was supplied).
+        For *feature mode*, the dataset-mean baseline is taken from
+        ``background_dataset`` if it was supplied at construction, otherwise
+        it is computed from ``dataset`` itself.
 
         Parameters
         ----------
@@ -386,6 +412,11 @@ class TimeSeriesSHAPExplainer:
         self._validate_boundaries(boundaries, T)
         feature_names = self._resolve_feature_names(F)
 
+        # For feature mode: prefer stored background mean; fall back to dataset mean.
+        dataset_mean = (
+            self._dataset_mean if self._dataset_mean is not None else X.mean(axis=0)
+        )
+
         n_windows = len(boundaries)
         total_samples = n_windows * self.instances_per_window
 
@@ -395,7 +426,14 @@ class TimeSeriesSHAPExplainer:
 
         local_explanations: list[WindowExplanation | FeatureExplanation] = []
         for i in idx:
-            exp = self.explain_instance(X[i], boundaries, mode=mode)
+            if mode == "window":
+                exp = self._explain_window_mode(X[i], boundaries)
+            elif mode == "feature":
+                exp = self._explain_feature_mode(
+                    X[i], boundaries, feature_names, dataset_mean
+                )
+            else:
+                raise ValueError(f"Unknown mode '{mode}'. Choose 'window' or 'feature'.")
             local_explanations.append(exp)
 
         # Stack and aggregate
@@ -423,40 +461,45 @@ class TimeSeriesSHAPExplainer:
         """
         Run Kernel-SHAP with *windows* as super-features.
 
-        Each coalition z ∈ {0,1}^M (M = number of windows) defines which
-        windows are 'active'.  Inactive windows are replaced by their
-        per-feature linear baselines.
+        Each coalition z in {0,1}^M (M = number of windows) defines which
+        windows are 'active'.  Inactive windows are filled from a fixed
+        coalition-independent reference (see :py:meth:`_apply_window_coalition`).
         """
-        T, F = instance.shape
         M = len(boundaries)
+        T, F = instance.shape
 
-        # Pre-compute all linear baselines  (one per window, shape (L_w, F))
-        baselines = self._compute_all_baselines(instance, boundaries)
+        # Fixed reference for masked windows -- must be coalition-independent so that
+        # the value function v(z) is well-approximated by the linear Kernel SHAP model.
+        # Dataset mean is preferred because it represents the marginal distribution;
+        # without a background we fall back to the instance's temporal mean (still
+        # coalition-independent, still valid, but lower contrast for typical instances).
+        if self._dataset_mean is not None:
+            window_baseline: np.ndarray = self._dataset_mean          # (T, F)
+        else:
+            window_baseline = np.broadcast_to(
+                instance.mean(axis=0, keepdims=True), (T, F)
+            ).copy()
 
-        # Build the fully-baseline version (used for base_value)
-        full_baseline = self._apply_window_coalition(
-            instance, boundaries, baselines, coalition=np.zeros(M, dtype=bool)
+        # Base value: all windows masked -> entire series replaced by window_baseline.
+        base_input = self._apply_window_coalition(
+            instance, boundaries, np.zeros(M, dtype=bool), window_baseline
         )
-        base_value = float(self.predict_fn(full_baseline[None])[0])
+        base_value = float(self.predict_fn(base_input[None])[0])
 
-        # Sample coalitions
+        # Sample coalitions (includes all-zeros and all-ones as anchors).
         Z, coalitions = self._sample_coalitions(M, self.n_perturbations)
 
-        # Build perturbed instances and query the model
         perturbed = np.stack(
             [
-                self._apply_window_coalition(instance, boundaries, baselines, c)
+                self._apply_window_coalition(instance, boundaries, c, window_baseline)
                 for c in coalitions
             ],
             axis=0,
-        )  # (N, T, F)
-        fx = self.predict_fn(perturbed)  # (N,)
+        )  # (n_perturbations+2, T, F)
+        fx = self.predict_fn(perturbed)  # (n_perturbations+2,)
 
-        # Kernel SHAP weights
         sizes = coalitions.sum(axis=1)
         weights = _kernel_shap_weights(M, sizes)
-
-        # Solve for φ
         phi = _weighted_least_squares_shap(Z, fx, weights, base_value)
 
         return WindowExplanation(
@@ -470,19 +513,35 @@ class TimeSeriesSHAPExplainer:
         self,
         instance: np.ndarray,
         boundaries: list[tuple[int, int]],
-        baselines: list[np.ndarray],
         coalition: np.ndarray,
+        window_baseline: np.ndarray,
     ) -> np.ndarray:
         """
         Construct a perturbed instance from a binary window coalition.
 
-        Active windows (coalition[w] == 1) keep original values.
-        Inactive windows are replaced by their linear baseline.
+        Active windows (``coalition[w] == True``) keep their original values.
+        Masked windows are replaced by ``window_baseline[start:end]``, which
+        is the same reference for every coalition -- coalition-independent
+        masking is required so that the value function v(z) is linear in z,
+        as assumed by Kernel SHAP.
+
+        Parameters
+        ----------
+        instance : np.ndarray, shape (T, F)
+        boundaries : list[tuple[int, int]]
+        coalition : np.ndarray, shape (M,), dtype bool
+        window_baseline : np.ndarray, shape (T, F)
+            Fixed reference used for every masked window; typically the
+            dataset mean or the instance temporal mean.
+
+        Returns
+        -------
+        np.ndarray, shape (T, F)
         """
         perturbed = instance.copy()
         for w, (start, end) in enumerate(boundaries):
             if not coalition[w]:
-                perturbed[start:end] = baselines[w]
+                perturbed[start:end] = window_baseline[start:end]
         return perturbed
 
     # ------------------------------------------------------------------
@@ -494,33 +553,37 @@ class TimeSeriesSHAPExplainer:
         instance: np.ndarray,
         boundaries: list[tuple[int, int]],
         feature_names: list[str],
+        dataset_mean: np.ndarray,
     ) -> FeatureExplanation:
         """
         Run Kernel-SHAP with *(window, feature)* pairs as atomic features.
 
-        Each coalition z ∈ {0,1}^{M·F} indicates which (window, feature)
-        combinations are active.  Inactive ones are replaced by the
-        corresponding slice of the linear baseline.
+        Each coalition z in {0,1}^{M*F} indicates which (window, feature)
+        combinations are active.  Inactive atoms are replaced by the
+        dataset-mean value at the corresponding (timestep, feature) position
+        (see :py:meth:`_apply_feature_coalition`).
+
+        Parameters
+        ----------
+        dataset_mean : np.ndarray, shape (T, F)
+            Per-timestep, per-feature mean computed from the background dataset.
         """
         T, F = instance.shape
         M = len(boundaries)
         n_atoms = M * F  # total atomic features
 
-        baselines = self._compute_all_baselines(instance, boundaries)
-
-        # Base value: all atoms inactive
+        # Base value: all atoms inactive (replaced by dataset mean everywhere)
         full_baseline = self._apply_feature_coalition(
-            instance, boundaries, baselines,
-            coalition=np.zeros(n_atoms, dtype=bool),
+            instance, boundaries, np.zeros(n_atoms, dtype=bool), dataset_mean
         )
         base_value = float(self.predict_fn(full_baseline[None])[0])
 
-        # Sample coalitions
+        # Sample coalitions (includes all-zeros and all-ones as anchors)
         Z, coalitions = self._sample_coalitions(n_atoms, self.n_perturbations)
 
         perturbed = np.stack(
             [
-                self._apply_feature_coalition(instance, boundaries, baselines, c)
+                self._apply_feature_coalition(instance, boundaries, c, dataset_mean)
                 for c in coalitions
             ],
             axis=0,
@@ -531,7 +594,7 @@ class TimeSeriesSHAPExplainer:
         weights = _kernel_shap_weights(n_atoms, sizes)
         phi_flat = _weighted_least_squares_shap(Z, fx, weights, base_value)
 
-        # Reshape φ from (M*F,) → (M, F)
+        # Reshape phi from (M*F,) -> (M, F)
         phi = phi_flat.reshape(M, F)
 
         return FeatureExplanation(
@@ -546,27 +609,30 @@ class TimeSeriesSHAPExplainer:
         self,
         instance: np.ndarray,
         boundaries: list[tuple[int, int]],
-        baselines: list[np.ndarray],
         coalition: np.ndarray,
+        dataset_mean: np.ndarray,
     ) -> np.ndarray:
         """
         Construct a perturbed instance from a binary (window, feature) coalition.
 
-        The coalition vector is ordered as::
+        Coalition vector ordering::
 
-            [w0_f0, w0_f1, …, w0_fF, w1_f0, …, wM_fF]
+            [w0_f0, w0_f1, ..., w0_fF-1, w1_f0, ..., wM-1_fF-1]
 
-        Active atoms keep original values; inactive atoms get the linear
-        baseline value for that specific (window, feature) position.
+        Active atoms keep original values; masked atoms are replaced by
+        ``dataset_mean[start:end, f]`` -- the background-dataset mean for that
+        feature over the window's timesteps.
+
+        Parameters
+        ----------
+        dataset_mean : np.ndarray, shape (T, F)
         """
-        T, F = instance.shape
-        M = len(boundaries)
         perturbed = instance.copy()
         atom = 0
         for w, (start, end) in enumerate(boundaries):
-            for f in range(F):
+            for f in range(instance.shape[1]):
                 if not coalition[atom]:
-                    perturbed[start:end, f] = baselines[w][:, f]
+                    perturbed[start:end, f] = dataset_mean[start:end, f]
                 atom += 1
         return perturbed
 
@@ -574,46 +640,101 @@ class TimeSeriesSHAPExplainer:
     # Shared utilities
     # ------------------------------------------------------------------
 
-    def _compute_all_baselines(
-        self,
-        instance: np.ndarray,
-        boundaries: list[tuple[int, int]],
-    ) -> list[np.ndarray]:
-        """Return a list of linear baseline arrays, one per window."""
-        return [
-            _linear_baseline(instance[start:end])
-            for start, end in boundaries
-        ]
-
     def _sample_coalitions(
         self,
         n_features: int,
         n_samples: int,
     ) -> tuple[np.ndarray, np.ndarray]:
         """
-        Sample random binary coalitions and append boundary conditions.
+        Sample binary coalitions and prepend the all-off / all-on anchors.
 
-        Boundary conditions (all-zeros and all-ones) are always included
-        to anchor the weighted regression.
+        Sampling strategy
+        -----------------
+        After log-space normalisation the per-coalition Kernel SHAP weight is
+        effectively non-zero *only* for the two extreme sizes::
+
+            w_norm(k=1)   = 1.0
+            w_norm(k=2)   ~= 0.015   (for M=68)
+            w_norm(k>=5)   ~= 0       (underflows even in float64)
+            w_norm(k=M-1) = 1.0
+
+        Pure stratified sampling (draw sizes proportional to total-class weight) still
+        misses the extreme sizes for large M: with M=68 and n=512, expected
+        k=1 samples per feature ~= 0.80, leaving ~45 % of features with
+        **zero** direct measurements.  The WLS then defaults to the
+        minimum-norm efficiency-satisfying solution phi_j = Delta / M -- uniformly
+        flat.
+
+        Fix: **basis-first sampling**.
+
+        1. Include every k=1 coalition (one per feature) and every k=M-1
+           coalition (one per absent feature) explicitly -- 2 M coalitions.
+           This guarantees each feature has at least one direct measurement.
+        2. Fill the remaining budget with stratified random sampling over the
+           *inner* sizes 2 ... M-2.  Those samples carry very small WLS weight
+           (< 2 %) but provide additional interaction signal.
 
         Returns
         -------
         Z : np.ndarray, shape (n_samples+2, n_features), dtype float
         coalitions : np.ndarray, shape (n_samples+2, n_features), dtype bool
         """
-        # Random coalitions
-        random_z = self.rng.integers(0, 2, size=(n_samples, n_features)).astype(bool)
+        M = n_features
+        all_off = np.zeros((1, M), dtype=bool)
+        all_on  = np.ones( (1, M), dtype=bool)
 
-        # Boundary conditions
-        all_off = np.zeros((1, n_features), dtype=bool)
-        all_on  = np.ones( (1, n_features), dtype=bool)
+        if M <= 1:
+            random_z = self.rng.integers(0, 2, size=(n_samples, M)).astype(bool)
+        else:
+            # ------------------------------------------------------------------
+            # Phase 1 - basis: all k=1 and all k=M-1 coalitions.
+            # np.eye gives one active feature per row; its complement gives M-1.
+            # ------------------------------------------------------------------
+            sz1  = np.eye(M, dtype=bool)            # (M, M)
+            szM1 = np.logical_not(sz1)              # (M, M)
+            basis_all = np.vstack([sz1, szM1])      # (2M, M)
+
+            n_basis = min(2 * M, n_samples)
+            if n_basis < 2 * M:
+                # Budget smaller than 2M -- randomly pick a subset.
+                idx = self.rng.choice(2 * M, size=n_basis, replace=False)
+                basis = basis_all[idx]
+            else:
+                basis = basis_all                   # full 2M basis rows
+
+            # ------------------------------------------------------------------
+            # Phase 2 - supplementary: stratified random over inner sizes.
+            # ------------------------------------------------------------------
+            n_extra = n_samples - n_basis
+            if n_extra > 0:
+                # Inner sizes: 2 ... M-2 (avoid 1 and M-1, already in basis).
+                # Fall back to 1 ... M-1 for tiny M where the range is empty.
+                if M >= 4:
+                    inner = np.arange(2, M - 1, dtype=float)
+                else:
+                    inner = np.arange(1, M, dtype=float)
+
+                iw = (M - 1) / (inner * (M - inner))
+                iw /= iw.sum()
+
+                ss = self.rng.choice(
+                    inner.astype(int), size=n_extra, replace=True, p=iw
+                )
+                extra = np.zeros((n_extra, M), dtype=bool)
+                for i, sz in enumerate(ss):
+                    active = self.rng.choice(M, size=int(sz), replace=False)
+                    extra[i, active] = True
+
+                random_z = np.vstack([basis, extra])
+            else:
+                random_z = basis
 
         coalitions = np.concatenate([all_off, all_on, random_z], axis=0)
         Z = coalitions.astype(float)
         return Z, coalitions
 
     def _resolve_feature_names(self, n_features: int) -> list[str]:
-        """Return stored names or auto-generate ``['f0', 'f1', …]``."""
+        """Return stored names or auto-generate ``['f0', 'f1', ...]``."""
         if self._feature_names is not None:
             if len(self._feature_names) != n_features:
                 warnings.warn(
@@ -651,22 +772,40 @@ class TimeSeriesSHAPExplainer:
                 raise ValueError(
                     f"Boundary [{i}] = ({s}, {e}) is invalid for T={T}."
                 )
+        # Detect overlaps by sorting and checking that each end <= next start.
+        sorted_bounds = sorted(boundaries)
+        for i in range(len(sorted_bounds) - 1):
+            if sorted_bounds[i][1] > sorted_bounds[i + 1][0]:
+                raise ValueError(
+                    f"Boundaries overlap: {sorted_bounds[i]} and "
+                    f"{sorted_bounds[i + 1]}."
+                )
 
     @staticmethod
     def _coerce_dataset(dataset: np.ndarray | pd.DataFrame) -> np.ndarray:
-        """Convert dataset to (N, T, F) float array."""
+        """Convert dataset to ``(N, T, F)`` float array."""
         if isinstance(dataset, pd.DataFrame):
-            # Expect MultiIndex (instance_id, timestep)
+            # Expect MultiIndex (instance_id, timestep); sort timesteps within
+            # each group so that row order inside a group matches the time axis.
             try:
-                arr = np.stack(
-                    [grp.values for _, grp in dataset.groupby(level=0)],
-                    axis=0,
-                )
+                groups = [
+                    grp.sort_index(level=1).values
+                    for _, grp in dataset.groupby(level=0, sort=True)
+                ]
             except Exception as exc:
                 raise ValueError(
-                    "DataFrame must have a two-level MultiIndex (instance, timestep)."
+                    "DataFrame must have a two-level MultiIndex (instance_id, timestep)."
                 ) from exc
-            return arr.astype(float)
+            if not groups:
+                raise ValueError("DataFrame contains no instances.")
+            timestep_counts = {g.shape[0] for g in groups}
+            if len(timestep_counts) > 1:
+                raise ValueError(
+                    "All instances must have the same number of timesteps; "
+                    f"found lengths: {sorted(timestep_counts)}."
+                )
+            return np.stack(groups, axis=0).astype(float)
+
         arr = np.asarray(dataset, dtype=float)
         if arr.ndim != 3:
             raise ValueError(

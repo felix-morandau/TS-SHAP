@@ -9,11 +9,12 @@ These boundaries are passed directly to :class:`TimeSeriesSHAPExplainer`.
 
 Available strategies
 --------------------
-* :class:`UniformSegmentation`       – equal-width windows.
-* :class:`ChangepointSegmentation`   – user-supplied changepoint indices.
-* :class:`SlopeChangeSegmentation`   – simple derivative-based detection.
-* :class:`RollingStdSegmentation`    – variance-shift detection.
-* :func:`boundaries_from_changepoints` – utility: convert raw indices → tuples.
+* :class:`UniformSegmentation`       -- equal-width windows.
+* :class:`ChangepointSegmentation`   -- user-supplied changepoint indices.
+* :class:`SlopeChangeSegmentation`   -- simple derivative-based detection.
+* :class:`RollingStdSegmentation`    -- variance-shift detection.
+* :class:`PELTSegmentation`          -- PELT via ``ruptures`` (adaptive, data-driven).
+* :func:`boundaries_from_changepoints` -- utility: convert raw indices to tuples.
 """
 
 from __future__ import annotations
@@ -192,8 +193,9 @@ class SlopeChangeSegmentation(BaseSegmentation):
         Z-score threshold applied to ``|Δy|`` for boundary detection.
     min_segment_length : int, default 5
         Minimum number of time steps between two consecutive boundaries.
-        Boundaries closer together are de-duplicated by keeping the one with
-        the larger derivative magnitude.
+        Candidates are accepted greedily left-to-right; any candidate within
+        ``min_segment_length`` steps of the most recently accepted boundary
+        is discarded.
 
     Notes
     -----
@@ -278,9 +280,9 @@ class RollingStdSegmentation(BaseSegmentation):
             )
             return [(0, T)]
 
-        # Compute rolling std using a simple strided approach
+        # Compute rolling std using a simple strided approach (exactly `window` elements)
         roll_std = np.array(
-            [y[max(0, i - self.window): i + 1].std() for i in range(T)]
+            [y[max(0, i - self.window + 1): i + 1].std() for i in range(T)]
         )
 
         # Reference: expanding std up to each point
@@ -297,3 +299,99 @@ class RollingStdSegmentation(BaseSegmentation):
                 prev = cp
 
         return boundaries_from_changepoints(filtered, T)
+
+
+class PELTSegmentation(BaseSegmentation):
+    """
+    Changepoint detection via PELT (Pruned Exact Linear Time).
+
+    Uses the ``ruptures`` library to find optimal segment boundaries by
+    minimising a cost function plus a per-changepoint penalty.  Unlike the
+    fixed-width strategies, PELT adapts to the signal: boundaries are placed
+    where the statistical structure of the time series actually changes, not
+    at arbitrary calendar intervals.
+
+    Parameters
+    ----------
+    model : str, default ``'rbf'``
+        Cost function passed to ``ruptures.Pelt``.  Common choices:
+
+        * ``'l2'``  -- piecewise-constant mean (fast, linear in T).
+        * ``'rbf'`` -- kernel-based, captures nonlinear distributional shifts.
+        * ``'l1'``  -- robust to outliers.
+
+    pen : float, default 3.0
+        Penalty added per additional changepoint.  Higher values produce
+        fewer, wider segments.  Tune for the typical series length and the
+        desired number of windows; a good starting range for ICU time series
+        of 48 hourly measurements is 1.0--5.0.
+    min_size : int, default 4
+        Minimum number of timesteps per segment (passed directly to
+        ``ruptures``).  Prevents spuriously short windows that the SHAP
+        regression cannot reliably explain.
+    jump : int, default 1
+        Subsampling factor (``ruptures`` parameter).  Values > 1 speed up
+        detection at the cost of changepoint resolution.
+
+    Raises
+    ------
+    ImportError
+        If ``ruptures`` is not installed.
+
+    Examples
+    --------
+    >>> seg = PELTSegmentation(model='rbf', pen=3.0, min_size=4)
+    >>> seg.segment(patient_ts)      # patient_ts shape (48, 17)
+    [(0, 18), (18, 35), (35, 48)]
+    """
+
+    def __init__(
+        self,
+        model: str = 'rbf',
+        pen: float = 3.0,
+        min_size: int = 4,
+        jump: int = 1,
+    ) -> None:
+        self.model = model
+        self.pen = pen
+        self.min_size = max(min_size, 2)
+        self.jump = jump
+
+    def segment(self, series: np.ndarray) -> list[tuple[int, int]]:
+        try:
+            import ruptures as rpt
+        except ImportError as exc:
+            raise ImportError(
+                "PELTSegmentation requires the 'ruptures' package. "
+                "Install it with:  pip install ruptures"
+            ) from exc
+
+        arr = np.asarray(series, dtype=float)
+        if arr.ndim == 1:
+            arr = arr[:, None]
+        T = arr.shape[0]
+
+        algo = rpt.Pelt(
+            model=self.model,
+            min_size=self.min_size,
+            jump=self.jump,
+        ).fit(arr)
+
+        try:
+            # ruptures returns end-exclusive breakpoints, always ending with T.
+            # e.g. [20, 35, 48] -> segments [0,20), [20,35), [35,48).
+            breakpoints = algo.predict(pen=self.pen)
+        except Exception as exc:
+            warnings.warn(
+                f"PELTSegmentation: ruptures failed ({exc}); "
+                "returning a single window.",
+                stacklevel=2,
+            )
+            return [(0, T)]
+
+        # Strip the trailing T; treat remaining points as segment starts.
+        changepoints = breakpoints[:-1]
+        if not changepoints:
+            return [(0, T)]
+
+        return boundaries_from_changepoints(changepoints, T)
