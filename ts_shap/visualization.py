@@ -25,9 +25,10 @@ from __future__ import annotations
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+from matplotlib.colors import TwoSlopeNorm
 from matplotlib.figure import Figure
 
-from .ts_shap_explainer import WindowExplanation, FeatureExplanation, GlobalExplanation
+from .explainer import WindowExplanation, FeatureExplanation, GlobalExplanation
 
 # Union type used in signatures below
 _LocalExp = WindowExplanation | FeatureExplanation
@@ -525,4 +526,78 @@ def plot_segmented_series(
     )
 
     fig.tight_layout()
+    return fig
+
+
+def plot_timestep_heatmap(
+    phi_tf: np.ndarray,
+    boundaries: list[tuple[int, int]],
+    feature_names: list[str],
+    title: str = "",
+    ax: plt.Axes | None = None,
+    vmax: float | None = None,
+) -> Figure:
+    """
+    Heatmap of timestep-resolution (T, F) SHAP values.
+
+    Renders a diverging ``RdBu_r`` heatmap (features on the y-axis, time on
+    the x-axis) and marks segment boundaries as dashed vertical lines.
+    Suitable for comparing custom SHAP explanations with WindowSHAP, which
+    natively produces ``(T, F)`` arrays.
+
+    Parameters
+    ----------
+    phi_tf : np.ndarray, shape (T, F)
+        Timestep-resolution SHAP values.  Typically produced by
+        :func:`expand_to_timesteps` or taken directly from a WindowSHAP
+        ``shap_values()`` call.
+    boundaries : list of (int, int)
+        Window boundaries in slice convention ``[(start, end), …]``, used
+        to draw dashed vertical separator lines.
+    feature_names : list[str]
+        Names for the F features displayed on the y-axis.
+    title : str, optional
+        Axes title.
+    ax : matplotlib.axes.Axes | None, optional
+        If provided, draw into this axes and return its parent figure.
+        If ``None``, a new figure is created.
+    vmax : float | None, optional
+        Symmetric colour-scale limit.  Defaults to ``max(|phi_tf|)``.
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    own_fig = ax is None
+    if own_fig:
+        fig, ax = plt.subplots(figsize=(13, max(4, len(feature_names) * 0.55 + 1)))
+    else:
+        fig = ax.get_figure()
+
+    lim = vmax if vmax is not None else (np.abs(phi_tf).max() or 1e-6)
+    norm = TwoSlopeNorm(vmin=-lim, vcenter=0, vmax=lim)
+
+    im = ax.imshow(
+        phi_tf.T,
+        aspect="auto",
+        cmap="RdBu_r",
+        norm=norm,
+        origin="upper",
+        interpolation="nearest",
+    )
+
+    for s, _ in boundaries:
+        if s > 0:
+            ax.axvline(s - 0.5, color="black", lw=1.2, ls="--")
+
+    ax.set_yticks(range(len(feature_names)))
+    ax.set_yticklabels(feature_names, fontsize=7)
+    ax.set_xlabel("Hour", fontsize=10)
+    if title:
+        ax.set_title(title, fontsize=10, fontweight="bold")
+
+    plt.colorbar(im, ax=ax, shrink=0.7, label="SHAP")
+
+    if own_fig:
+        fig.tight_layout()
     return fig

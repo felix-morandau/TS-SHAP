@@ -116,6 +116,97 @@ class GlobalExplanation:
     feature_names: list[str] = field(default_factory=list)
 
 
+@dataclass
+class AdaptiveGlobalExplanation:
+    """
+    Result of :py:meth:`TimeSeriesSHAPExplainer.explain_global_adaptive`.
+
+    Attributes
+    ----------
+    phi_timestep : np.ndarray, shape (N, T, F)
+        Per-instance timestep-projected SHAP values.  Each slice
+        ``phi_timestep[k]`` is the output of :func:`expand_to_timesteps`
+        for instance ``k``.
+    global_mean : np.ndarray, shape (T, F)
+        Element-wise mean of ``|phi_timestep|`` across instances (axis 0).
+        Suitable for passing to :func:`plot_timestep_heatmap`.
+    feature_mean : np.ndarray, shape (F,)
+        Mean of ``|phi_timestep|`` across both instances and timesteps
+        (axes 0 and 1).  Suitable for ranked-bar global importance charts.
+    instance_indices : np.ndarray, shape (N,)
+        Indices into the original dataset identifying which instances were
+        explained.
+    feature_names : list[str]
+        Names of the F features.
+    """
+    phi_timestep: np.ndarray
+    global_mean: np.ndarray
+    feature_mean: np.ndarray
+    instance_indices: np.ndarray
+    feature_names: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Timestep-projection utility
+# ---------------------------------------------------------------------------
+
+def expand_to_timesteps(
+    explanation: "FeatureExplanation | np.ndarray",
+    boundaries: list[tuple[int, int]] | None = None,
+    T: int | None = None,
+) -> np.ndarray:
+    """
+    Project window-space (M, F) SHAP values to timestep-space (T, F).
+
+    Implements uniform redistribution (Nayebi et al. 2023, Eq. 5): each
+    window's SHAP value is divided by the window length and broadcast across
+    every timestep in that window.
+
+    Parameters
+    ----------
+    explanation : FeatureExplanation or np.ndarray of shape (M, F)
+        When a ``FeatureExplanation`` is passed, ``boundaries`` and ``T`` are
+        inferred from the object and must **not** be supplied.
+        When a raw ``(M, F)`` array is passed, both ``boundaries`` and ``T``
+        are required.
+    boundaries : list of (int, int) | None
+        Required when ``explanation`` is a raw array; ignored otherwise.
+    T : int | None
+        Total number of timesteps.  Required when ``explanation`` is a raw
+        array; ignored otherwise.
+
+    Returns
+    -------
+    np.ndarray, shape (T, F)
+    """
+    if isinstance(explanation, FeatureExplanation):
+        if boundaries is not None or T is not None:
+            raise ValueError(
+                "Do not pass `boundaries` or `T` when `explanation` is a "
+                "FeatureExplanation — they are inferred from the object."
+            )
+        phi_wf = explanation.shap_values
+        boundaries = explanation.segment_boundaries
+        T = explanation.instance.shape[0]
+    else:
+        phi_wf = np.asarray(explanation, dtype=float)
+        if phi_wf.ndim != 2:
+            raise ValueError(
+                f"`explanation` array must be 2-D (M, F), got shape {phi_wf.shape}."
+            )
+        if boundaries is None or T is None:
+            raise ValueError(
+                "When `explanation` is a raw array, both `boundaries` and `T` "
+                "are required."
+            )
+
+    F = phi_wf.shape[1]
+    out = np.zeros((T, F), dtype=float)
+    for w, (s, e) in enumerate(boundaries):
+        out[s:e] = phi_wf[w] / (e - s)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Core SHAP solver (weighted least squares / Kernel SHAP style)
 # ---------------------------------------------------------------------------
@@ -447,6 +538,88 @@ class TimeSeriesSHAPExplainer:
             local_explanations=local_explanations,
             mode=mode,
             feature_names=feature_names if mode == "feature" else [],
+        )
+
+    def explain_global_adaptive(
+        self,
+        dataset: np.ndarray,
+        segmentation_fn: Callable[[np.ndarray], list[tuple[int, int]]],
+        n_instances: int | None = None,
+        mode: Literal["feature"] = "feature",
+        verbose: bool = False,
+    ) -> "AdaptiveGlobalExplanation":
+        """
+        Global explanation with per-instance adaptive segmentation.
+
+        Unlike :py:meth:`explain_global`, which requires a single fixed set of
+        window boundaries shared by all instances, this method calls
+        ``segmentation_fn`` on each instance individually.  Results are
+        aggregated in timestep space so that variable-length boundaries remain
+        comparable across the dataset.
+
+        Parameters
+        ----------
+        dataset : np.ndarray, shape (N, T, F)
+            Collection of time series instances.
+        segmentation_fn : callable
+            A function with signature
+            ``(np.ndarray of shape (T, F)) -> list[tuple[int, int]]``
+            that returns per-instance window boundaries.
+            ``PELTSegmentation(...).segment`` is the primary intended value.
+        n_instances : int | None, default None
+            Number of instances to sample and explain.  ``None`` uses all N.
+            Sampling is with replacement when ``n_instances > N``.
+        mode : {'feature'}, default 'feature'
+            Only ``'feature'`` mode is supported; window mode is not supported
+            because window-space SHAP shapes vary per instance when boundaries
+            are adaptive.
+        verbose : bool, default False
+            If ``True``, print progress every 10 instances.
+
+        Returns
+        -------
+        AdaptiveGlobalExplanation
+        """
+        if mode != "feature":
+            raise NotImplementedError(
+                "explain_global_adaptive only supports mode='feature'. "
+                "For window mode with fixed boundaries use explain_global()."
+            )
+        if self._dataset_mean is None:
+            raise RuntimeError(
+                "explain_global_adaptive requires a background_dataset for "
+                "baselines. Pass `background_dataset` when constructing the explainer."
+            )
+
+        X = self._coerce_dataset(dataset)
+        N, T, F = X.shape
+        feature_names = self._resolve_feature_names(F)
+
+        if n_instances is None:
+            idx = np.arange(N)
+        else:
+            replace = n_instances > N
+            idx = self.rng.choice(N, size=n_instances, replace=replace)
+
+        n = len(idx)
+        phi_stack = np.zeros((n, T, F), dtype=float)
+
+        for k, i in enumerate(idx):
+            bounds = segmentation_fn(X[i])
+            exp = self._explain_feature_mode(
+                X[i], bounds, feature_names, self._dataset_mean
+            )
+            phi_stack[k] = expand_to_timesteps(exp)
+            if verbose and (k + 1) % 10 == 0:
+                print(f"  global_adaptive: {k + 1}/{n}")
+
+        abs_stack = np.abs(phi_stack)
+        return AdaptiveGlobalExplanation(
+            phi_timestep=phi_stack,
+            global_mean=abs_stack.mean(axis=0),
+            feature_mean=abs_stack.mean(axis=(0, 1)),
+            instance_indices=idx,
+            feature_names=feature_names,
         )
 
     # ------------------------------------------------------------------

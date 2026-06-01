@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.backends.legacy:build"
+
+[project]
+name = "ts-shap"
+version = "0.1.0"
+description = "Model-agnostic Kernel-SHAP explainer for multivariate time series"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Felix Morandau", email = "felix.morandau@gmail.com" }]
+
+dependencies = [
+    "numpy>=1.24",
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "ruptures>=1.1",        # PELT segmentation
+]
+
+[project.optional-dependencies]
+benchmark = [
+    "tensorflow>=2.12",     # GRU models in benchmark datasets
+    "scikit-learn>=1.3",    # stratified splits in loaders.py
+    "pyarrow>=12.0",        # parquet results cache
+]
+dev = [
+    "pytest>=7.4",
+    "pytest-cov",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["ts_shap*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
