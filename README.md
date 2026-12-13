@@ -152,7 +152,7 @@ Results are cached under `notebooks/cache/` (MD5-keyed pickles). Re-run from Sec
 
 ```bibtex
 @thesis{morandau2026tsshap,
-  title  = {Custom Kernel-SHAP for Multivariate Time Series Explanation},
+  title  = {TS-SHAP: A framework for time series explainability},
   author = {Morandau, Felix},
   year   = {2026},
   school = {},
